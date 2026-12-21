@@ -3,6 +3,20 @@
 Raise KDE Plasma's built-in **Audio Volume** ceiling from **150%** to **200%** —
 and keep it there automatically across `plasma-pa` updates from `apt`.
 
+## Screenshots
+
+**Sound settings** — the Speakers slider now reaches 200%:
+
+<img src="screenshots/sound-settings-200.png" alt="KDE Sound settings: Speakers slider at 200%" width="600">
+
+**Volume OSD** — the volume keys and applet OSD can go up to 200%:
+
+<img src="screenshots/osd-200.png" alt="KDE volume OSD showing 200%" width="600">
+
+**Status** — `plasma-pa-boost status` confirms the patch is active:
+
+<img src="screenshots/status.png" alt="plasma-pa-boost status output: PATCHED (ceiling 200%)" width="700">
+
 ## The problem
 
 KDE Plasma's Audio Volume applet caps the volume slider at **150%** even with
