@@ -1,0 +1,6 @@
+[Unit]
+Description=Re-apply the 200% volume-ceiling patch to plasma-pa if needed
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/plasma-pa-boost check

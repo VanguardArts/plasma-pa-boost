@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# plasma-pa-boost — raise KDE Plasma's Audio Volume ceiling from 150% to 200%
+# and keep the patch applied across plasma-pa package updates.
+#
+# Commands:
+#   apply   build & install the patched plasma-pa parts for the installed version
+#   check   apply only if the installed plasma-pa changed or the patch was lost
+#   status  show current patch status
+#   revert  restore stock plasma-pa files and disable the auto-repatch
+#
+# Installed to /usr/local/sbin/plasma-pa-boost (must run as root).
+set -uo pipefail
+
+STATE_DIR="/var/lib/plasma-pa-boost"
+LOG_FILE="/var/log/plasma-pa-boost.log"
+QML_PLUGIN="/usr/lib/x86_64-linux-gnu/qt6/qml/org/kde/plasma/private/volume/libplasma-volume-declarative.so"
+KDED_PLUGIN="/usr/lib/x86_64-linux-gnu/qt6/plugins/kf6/kded/audioshortcutsservice.so"
+TARBALL_URL_BASE="https://download.kde.org/stable/plasma"
+WORK=""
+
+log() {
+    local msg
+    msg="[$(date '+%Y-%m-%d %H:%M:%S')] plasma-pa-boost: $*"
+    printf '%s\n' "$msg" >&2
+    if [ "$(id -u)" = 0 ]; then printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true; fi
+}
+die() { log "ERROR: $*"; exit 1; }
+cleanup() { [ -n "$WORK" ] && rm -rf "$WORK"; }
+trap cleanup EXIT
+
+installed_version() { dpkg-query -W -f='${Version}' plasma-pa 2>/dev/null; }
+
+upstream_version() {
+    local v
+    v="$(dpkg-query -W -f='${source:Version}' plasma-pa 2>/dev/null || true)"
+    [ -n "$v" ] || v="$(installed_version || true)"
+    v="${v#*:}"
+    v="${v%-*}"
+    printf '%s' "$v"
+}
+
+state_get() {
+    [ -f "$STATE_DIR/state" ] || return 0
+    grep -m1 "^$1=" "$STATE_DIR/state" 2>/dev/null | cut -d= -f2-
+}
+
+sha_of() { sha256sum "$1" 2>/dev/null | awk '{print $1}'; }
+
+is_patched() {
+    local v
+    v="$(installed_version || true)"
+    [ -n "$v" ] || return 1
+    [ "$(state_get version)" = "$v" ] || return 1
+    [ -f "$QML_PLUGIN" ] || return 1
+    [ -f "$KDED_PLUGIN" ] || return 1
+    [ "$(sha_of "$QML_PLUGIN")" = "$(state_get sha_qml)" ] || return 1
+    [ "$(sha_of "$KDED_PLUGIN")" = "$(state_get sha_kded)" ] || return 1
+    return 0
+}
+
+reload_plasma() {
+    # Best-effort: restart kded6 + plasmashell for logged-in Plasma users so the
+    # new plugins load immediately. If no session is active it applies at login.
+    local uid user rt
+    for uid in $(loginctl list-sessions --no-legend 2>/dev/null | awk '{print $2}' | sort -un); do
+        case "$uid" in ''|*[!0-9]*) continue ;; esac
+        rt="/run/user/$uid"
+        [ -d "$rt" ] || continue
+        [ -S "$rt/bus" ] || continue
+        user="$(id -nu "$uid" 2>/dev/null)" || continue
+        log "reloading Plasma for $user (uid $uid)"
+        if ! "${RUNUSER:-/usr/sbin/runuser}" -u "$user" -- env XDG_RUNTIME_DIR="$rt" \
+              DBUS_SESSION_BUS_ADDRESS="unix:path=$rt/bus" \
+              systemctl --user restart plasma-kded6.service plasma-plasmashell.service \
+              >/dev/null 2>&1; then
+            log "could not reload Plasma for $user — the patch will apply at next login"
+        fi
+    done
+}
+
+apply_patch() {
+    [ "$(id -u)" = 0 ] || die "must be run as root (use sudo)"
+    local ver up src built_qml built_kded bdir
+    ver="$(installed_version || true)"
+    [ -n "$ver" ] || die "plasma-pa is not installed"
+
+    if is_patched; then
+        log "plasma-pa $ver already patched — nothing to do"
+        return 0
+    fi
+
+    up="$(upstream_version)"
+    if ! [[ "$up" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+        die "could not derive an upstream source version from '$ver'"
+    fi
+
+    WORK="$(mktemp -d /var/tmp/plasma-pa-boost.XXXXXX)" || die "mktemp failed"
+
+    log "downloading plasma-pa $up source"
+    curl -fsSL --retry 3 --connect-timeout 20 -o "$WORK/plasma-pa-$up.tar.xz" \
+        "$TARBALL_URL_BASE/$up/plasma-pa-$up.tar.xz" \
+        || die "failed to download plasma-pa-$up.tar.xz"
+
+    tar -C "$WORK" -xf "$WORK/plasma-pa-$up.tar.xz" || die "failed to extract source"
+    src="$WORK/plasma-pa-$up"
+    [ -d "$src" ] || die "unexpected tarball layout"
+
+    log "patching source: volume ceiling 150% -> 200%"
+    python3 - "$src" <<'PYEOF' || die "source patching failed — upstream code changed; leaving stock binaries in place"
+import re, sys
+root = sys.argv[1]
+
+# 1) QML plugin: PulseAudio.MaximalVolume = normalVolume * 1.5 -> * 2.0
+p = root + "/src/qml/plugin.cpp"
+s = open(p, encoding="utf-8").read()
+pat = re.compile(r'setProperty\(\s*QStringLiteral\(\s*"MaximalVolume"\s*\)\s*,\s*\(double\)\s*PulseAudioQt::normalVolume\(\)\s*\*\s*[0-9.]+\s*\)\s*;')
+s2, n1 = pat.subn('setProperty(QStringLiteral("MaximalVolume"), (double)PulseAudioQt::normalVolume() * 2.0);', s)
+if n1 != 1:
+    sys.exit("MaximalVolume assignment not found in %s" % p)
+open(p, "w", encoding="utf-8").write(s2)
+
+# 2) kded shortcut service + OSD: raiseMaximumVolume ? 150 : 100 -> ? 200 : 100
+p = root + "/src/kded/audioshortcutsservice.cpp"
+s = open(p, encoding="utf-8").read()
+pat = re.compile(r'(raiseMaximumVolume\(\)\s*\?\s*)150(\s*:\s*100)')
+s2, n2 = pat.subn(r'\g<1>200\g<2>', s)
+if n2 < 1:
+    sys.exit("raiseMaximumVolume 150/100 ceiling not found in %s" % p)
+open(p, "w", encoding="utf-8").write(s2)
+
+print("patched: MaximalVolume x%d, shortcut/OSD ceiling x%d" % (n1, n2))
+PYEOF
+
+    log "configuring (cmake)"
+    if ! cmake -S "$src" -B "$WORK/build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_DOC=OFF -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX=/usr > "$WORK/cmake.log" 2>&1; then
+        tail -25 "$WORK/cmake.log" >&2
+        die "cmake configure failed"
+    fi
+
+    log "building (ninja)"
+    if ! cmake --build "$WORK/build" > "$WORK/build.log" 2>&1; then
+        tail -25 "$WORK/build.log" >&2
+        die "build failed"
+    fi
+
+    built_qml="$WORK/build/bin/org/kde/plasma/private/volume/libplasma-volume-declarative.so"
+    built_kded="$WORK/build/bin/kf6/kded/audioshortcutsservice.so"
+    [ -f "$built_qml" ] || die "built QML plugin not found"
+    [ -f "$built_kded" ] || die "built kded plugin not found"
+
+    bdir="$STATE_DIR/orig/$(printf '%s' "$ver" | tr -c 'A-Za-z0-9._-' '_')"
+    mkdir -p "$bdir" || die "cannot create $bdir"
+    [ -f "$bdir/libplasma-volume-declarative.so" ] || cp -a "$QML_PLUGIN" "$bdir/" 2>/dev/null || true
+    [ -f "$bdir/audioshortcutsservice.so" ] || cp -a "$KDED_PLUGIN" "$bdir/" 2>/dev/null || true
+
+    install -m 0644 "$built_qml" "$QML_PLUGIN" || die "failed to install QML plugin"
+    install -m 0644 "$built_kded" "$KDED_PLUGIN" || die "failed to install kded plugin"
+
+    {
+        echo "version=$ver"
+        echo "upstream=$up"
+        echo "sha_qml=$(sha_of "$QML_PLUGIN")"
+        echo "sha_kded=$(sha_of "$KDED_PLUGIN")"
+        echo "patched_at=$(date -Iseconds)"
+        echo "backup=$bdir"
+    } > "$STATE_DIR/state"
+
+    log "installed patched plasma-pa plugins for $ver (ceiling = 200%)"
+    reload_plasma
+}
+
+cmd_check() {
+    dpkg-query -W plasma-pa >/dev/null 2>&1 || exit 0
+    if is_patched; then exit 0; fi
+    log "plasma-pa $(installed_version) is not patched (or was updated); re-applying"
+    apply_patch
+}
+
+cmd_status() {
+    local ver
+    ver="$(installed_version || true)"
+    echo "installed plasma-pa: ${ver:-<not installed>}"
+    echo "upstream version:    $(upstream_version)"
+    echo "state version:       $(state_get version)"
+    echo "state patched_at:    $(state_get patched_at)"
+    if is_patched; then
+        echo "status:              PATCHED (ceiling 200%)"
+    else
+        echo "status:              NOT patched (ceiling 150%)"
+    fi
+}
+
+cmd_revert() {
+    [ "$(id -u)" = 0 ] || die "must be run as root (use sudo)"
+    local bdir f
+    bdir="$(state_get backup)"
+    if [ -z "$bdir" ] || [ ! -d "$bdir" ]; then
+        die "no backup found — reinstall the package instead: sudo apt-get install --reinstall plasma-pa"
+    fi
+    for f in libplasma-volume-declarative.so audioshortcutsservice.so; do
+        [ -f "$bdir/$f" ] || continue
+        case "$f" in
+            libplasma-volume-declarative.so) install -m 0644 "$bdir/$f" "$QML_PLUGIN" ;;
+            audioshortcutsservice.so)        install -m 0644 "$bdir/$f" "$KDED_PLUGIN" ;;
+        esac
+    done
+    rm -f "$STATE_DIR/state"
+    systemctl disable --now plasma-pa-boost-check.timer >/dev/null 2>&1 || true
+    if [ -f /etc/apt/apt.conf.d/99plasma-pa-boost ]; then
+        mv /etc/apt/apt.conf.d/99plasma-pa-boost /etc/apt/apt.conf.d/99plasma-pa-boost.disabled
+        log "disabled apt hook (moved to 99plasma-pa-boost.disabled)"
+    fi
+    log "reverted to stock plasma-pa (ceiling 150%)"
+    reload_plasma
+}
+
+case "${1:-status}" in
+    apply)  apply_patch ;;
+    check)  cmd_check ;;
+    status) cmd_status ;;
+    revert) cmd_revert ;;
+    *) echo "usage: $0 {apply|check|status|revert}" >&2; exit 2 ;;
+esac

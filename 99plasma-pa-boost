@@ -1,0 +1,4 @@
+// plasma-pa-boost: re-apply the 200% volume-ceiling patch after dpkg runs.
+// (Runs the check after every apt/dpkg transaction; it is a fast no-op unless
+// plasma-pa was updated or its plugins were replaced.)
+DPkg::Post-Invoke { "/usr/local/sbin/plasma-pa-boost check >/dev/null 2>&1 || true"; };
