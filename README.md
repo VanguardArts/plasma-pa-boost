@@ -30,11 +30,27 @@ There is no configuration key for it.
 
 ## Install
 
+Requires `sudo` and internet access.
+
+**Option A — from the release tarball (no git needed):**
+
+```bash
+curl -fL -o plasma-pa-boost.tar.gz \
+  https://github.com/VanguardArts/plasma-pa-boost/archive/refs/tags/v1.0.0.tar.gz
+tar xf plasma-pa-boost.tar.gz
+cd plasma-pa-boost-1.0.0
+sudo bash plasma-pa-boost-setup.sh
+```
+
+**Option B — git clone:**
+
 ```bash
 git clone https://github.com/VanguardArts/plasma-pa-boost.git
 cd plasma-pa-boost
 sudo bash plasma-pa-boost-setup.sh
 ```
+
+Or clone a specific release: `git clone --branch v1.0.0 --depth 1 https://github.com/VanguardArts/plasma-pa-boost.git`.
 
 The setup script:
 
